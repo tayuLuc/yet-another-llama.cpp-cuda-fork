@@ -1,7 +1,7 @@
 name: Build llama.cpp forks with CUDA
 
 # Best-of-all multi-fork CUDA builder.
-# Builds 4 llama.cpp forks for CUDA 13.2 (RTX 5090 / sm_120 + all prior gens), amd64 only:
+# Builds the llamacpp-kind forks for CUDA 13.2 (RTX 5090 / sm_120 + all prior gens), amd64 only:
 #   - vanilla      : ggml-org/llama.cpp
 #   - turboquant   : TheTom/llama-cpp-turboquant
 #   - atomic       : AtomicBot-ai/atomic-llama-cpp-turboquant
