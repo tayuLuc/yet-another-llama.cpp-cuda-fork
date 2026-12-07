@@ -97,6 +97,12 @@ Features:
 - Useful for development and debugging
 
 #### `check-releases.sh`
+DEAD CODE: a prototype detector polling upstream `ai-dock/llama.cpp-cuda`
+releases — not wired to any workflow, does not read `forks.json`. The live
+detector is the matrix plan in `.github/workflows/build-cuda.yml` (it iterates
+`forks.json`, builds this repo, then dispatches the image repo's
+`build-image.yml`). Kept for local inspection only.
+
 Checks for new llama.cpp releases:
 ```bash
 ./scripts/check-releases.sh

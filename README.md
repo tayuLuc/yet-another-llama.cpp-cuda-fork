@@ -22,7 +22,7 @@ For every fork we detect **two independent sources** and emit one release each:
   inside the fork build.
 - **nightly** — HEAD commit of the fork's tracked branch.
 
-So up to **8 releases** per run (4 forks × 2 modes). Each release contains
+So up to **10 releases** per run (5 forks × 2 modes). Each release contains
 `llama-server`, `llama-cli`, `llama-bench`, and `VERSION.txt`.
 
 The CUDA runtime `.so` libraries (`libcudart`, `libcublas`, `libcublasLt`) are
