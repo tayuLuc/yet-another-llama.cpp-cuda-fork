@@ -92,9 +92,12 @@ git checkout "$REF"
 # /usr/local/cuda/lib64), so the lane takes the author's choice.
 #
 # -DBASALT_PYTHON_ENV is deliberately NOT passed. The flag is not inert
-# (cmake/python_env.cmake:2,6,45: with the default ON the build finds uv - downloading
-# uv 0.12.19 into the build folder at configure time when PATH has none - and runs
-# `uv sync --locked --inexact`, creating .venv in the source tree); it is inert for the
+# (cmake/python_env.cmake at 055e5ea9bcb8: option BASALT_PYTHON_ENV ... ON at :11,
+# `set(_basalt_uv_version 0.12.19)` at :13, the configure-time download message at :46
+# (:45 at 26f09fdefa6f), the rationale comment at :2 and :6): with the default ON the
+# build finds uv - downloading it into the build folder at configure time when PATH has
+# none - and runs `uv sync --locked --inexact`, creating .venv in the source tree.
+# The flag is inert for the
 # ARTIFACT, because the packer ships no environment (tools/package_release.py:7, "No
 # CUDA libraries and no Python environment are packed") and the consumer image builds
 # the venv itself (tayuLuc/llama-swap-cuda-images Dockerfile:55 uv base, :71-72
@@ -231,6 +234,14 @@ find "binaries/${SUBDIR}/bin/" -type f -executable -exec strip {} \; 2>/dev/null
 # ref being built, and it says nothing about device code.
 #   green ref 000b22f0ea46  CMakeLists.txt:89   set(_gpu_runtime_target CUDA::cudart)
 #   red   ref 26f09fdefa6f  CMakeLists.txt:88   set(_gpu_runtime_target CUDA::cudart_static)
+# Line-for-line, at the ref this lane builds today (055e5ea9bcb8, main HEAD, 28 commits
+# ahead of the red ref): CMakeLists.txt is 171 lines there - the file was split into
+# cmake/ modules since the 3117-line green-ref version - and :85-88 carry the same
+# comment and the same `set(_gpu_runtime_target CUDA::cudart_static)`. Also re-measured
+# identical at that ref: cmake/cublas.cmake (24 lines, :10-13 and :19-23),
+# cmake/programs.cmake:66, cmake/core_libs.cmake:99 and :129,
+# cmake/check_kernel_stack.cmake:11 and :16, tools/package_release.py:24 and :65,
+# .github/workflows/release.yml:73-86.
 # (both lines quoted verbatim from the files at those refs; the executable's link line
 # moved with the rewrite, from CMakeLists.txt:1295
 # `target_link_libraries(basalt PRIVATE models serve_shared engine_session ${_gpu_runtime_target})`
