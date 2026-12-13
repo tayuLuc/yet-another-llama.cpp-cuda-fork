@@ -103,11 +103,19 @@ git checkout "$REF"
 # changes build-time network and .venv behaviour, not the artifact, so it stays a lane
 # owner's decision and out of this gate fix.
 #
-# Configure output goes to a file, not straight to the job log, so the CUDA toolkit
-# major can be asserted from it (probe (d) below); the rc is taken from cmake itself,
-# not from a pipeline tail, and the log is echoed afterwards so a failed configure is
-# still visible in the job.
-cmake -B build -S . \
+# Configure output goes to a file so the CUDA toolkit major can be asserted from it
+# (probe (d) below), and the file is printed - in full, because the lines the probe
+# reads (`The CUDA compiler identification is NVIDIA ...`, `basalt: CUDA arch ...`) are
+# among the last ones a configure prints.
+#
+# The failure branch MUST be the condition of an `if`. The script runs under `set -e`
+# (line 14), so `cmake ... > log` followed by `rc=$?` never reaches the handler: set -e
+# kills the shell on the failing cmake and the log - the only copy of why the configure
+# died, since it is no longer on stdout - stays in the container and dies with it. Probed
+# on the node: `set -e; false > /tmp/p.log 2>&1; rc=$?; echo handler` prints nothing and
+# exits 1; the `if !` form prints the handler. An `if` condition is exactly the context
+# set -e does not fire in, so the handler runs, prints the log, and exits 1 itself.
+if ! cmake -B build -S . \
   -G Ninja \
   -DCMAKE_BUILD_TYPE=Release \
   -DBUILD_TESTING=OFF \
@@ -116,10 +124,12 @@ cmake -B build -S . \
   -DCMAKE_CUDA_ARCHITECTURES="${ARCHS:-120}" \
   -DCMAKE_C_COMPILER_LAUNCHER=ccache \
   -DCMAKE_CXX_COMPILER_LAUNCHER=ccache \
-  -DCMAKE_CUDA_COMPILER_LAUNCHER=ccache > /tmp/basalt-configure.log
-configure_rc=$?
-sed -n '1,200p' /tmp/basalt-configure.log
-[ "${configure_rc}" -eq 0 ] || { echo "FATAL: cmake configure failed (rc=${configure_rc}); last 40 lines:" >&2; tail -40 /tmp/basalt-configure.log >&2; exit "${configure_rc}"; }
+  -DCMAKE_CUDA_COMPILER_LAUNCHER=ccache > /tmp/basalt-configure.log 2>&1; then
+  echo "FATAL: cmake configure failed; full configure log follows" >&2
+  cat /tmp/basalt-configure.log >&2
+  exit 1
+fi
+cat /tmp/basalt-configure.log
 
 # (d) The toolkit the build really used must be the major the lane advertises. nvcc
 # names its version as major.minor.patch in the line CMake prints for the compiler
@@ -375,7 +385,9 @@ done
 # --verify probe on a binary it cannot load, prints nothing on stdout, and an awk over an
 # empty pipe reads as green (the reason that gate has the `|| { ...; exit 1; }` form).
 mkdir -p /tmp/cuda-stubs
-[ -f /usr/local/cuda/lib64/stubs/libcuda.so ] && cp /usr/local/cuda/lib64/stubs/libcuda.so /tmp/cuda-stubs/libcuda.so.1
+if [ -f /usr/local/cuda/lib64/stubs/libcuda.so ]; then
+  cp /usr/local/cuda/lib64/stubs/libcuda.so /tmp/cuda-stubs/libcuda.so.1
+fi
 while IFS= read -r f; do
   magic=$(od -An -N4 -tx1 "$f" 2>/dev/null | awk '{print $1 $2 $3 $4}')
   [ "${magic}" = "7f454c46" ] || continue
