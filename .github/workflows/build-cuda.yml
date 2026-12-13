@@ -47,9 +47,29 @@ jobs:
       # Restore last-built refs from Actions cache (one key per fork+mode).
       # Cache TTL is set in repo Settings > Actions > General > Cache
       # (public repos cap at 7 days; self-hosted/paid can raise it).
+      #
+      # actions/cache/restore, not actions/cache: this job only READS the ref
+      # memory. The combined action also armed a post-job save, and that post step
+      # uploaded a tree the planner never writes: run 49105822725 job
+      # 151054081793 logged "Sent 1182 of 1182" then "Cache saved with key:
+      # fork-refs-v2-49105822725" at 11:49:08 - a key carrying that run's own
+      # run_id, which no future run's github.run_id can ever equal, so it is
+      # unrestorable dead weight in the cache quota (the restore above came from
+      # "Cache hit for restore-key: fork-refs-v2-48981521122-infernix-stable").
+      # `save-always`, the input that forced that post save, is deprecated by v6
+      # (action.yml:29-36) and is the source of the 14 warning annotations of run
+      # 49105822725. The build job carries the full restore/save split.
+      #
+      # KEY AND PATH MUST NOT CHANGE. A cache entry is looked up by key + cache
+      # version in the branch of the run, then on the default branch (GitHub
+      # docs, "Cache key matching"), and a key can be written only once per
+      # scope, so renaming fork-refs-v2-* discards the recorded refs and forces
+      # a full rebuild of every fork. Prefix semantics relied on here: an
+      # ordered restore-key is prefix-matched and the most recently created
+      # entry wins (same docs).
       - name: Restore last-built refs (cache)
         id: restore-refs
-        uses: actions/cache@v6
+        uses: actions/cache/restore@v6
         with:
           path: .cache-refs
           key: fork-refs-v2-${{ github.run_id }}
@@ -188,6 +208,27 @@ jobs:
       - name: Checkout
         uses: actions/checkout@v5
 
+      # Restore the shared .cache-refs tree BEFORE anything writes into it.
+      # The old order (write ref -> actions/cache restore, save in the post step)
+      # let the restore extract the parent tar OVER the ref file this leg had
+      # just written: job 151054179144 wrote .cache-refs/vanilla-stable.txt at
+      # 11:54:05.166 and the restore extracted at 11:54:05.719, so the archived
+      # entry carried the parent's value and not the new ref. Measured
+      # consequence, check-forks logs of runs 48981521122 (12.12) and
+      # 49105822725 (12.13): vanilla stable 88405c1afe45, turboquant
+      # f7c3638e83ff, prism cefef7c9d141 and atomic stable 30a7a6689bec were all
+      # reported "-> changed" on BOTH days - only atomic nightly matched - so
+      # ~195 build-runner-minutes a day went into rebuilding refs the memory
+      # never recorded. Restore first, write, then save at the end.
+      - name: Restore last-built refs (cache)
+        id: restore-refs
+        uses: actions/cache/restore@v6
+        with:
+          path: .cache-refs
+          key: fork-refs-v2-${{ github.run_id }}-${{ matrix.name }}-${{ matrix.mode }}
+          restore-keys: |
+            fork-refs-v2-
+
       # Skip the build entirely if a release with this exact fork+sha tag
       # already exists — no point burning 40-60 min rebuilding identical binaries.
       - name: Check if release already exists
@@ -235,8 +276,23 @@ jobs:
           echo "=== After Cleanup ==="
           df -h
 
-      - name: Setup Compiler Cache (ccache)
-        uses: actions/cache@v6
+      # Restore-only half of the ccache pair. The save half sits at the END of
+      # this job under `if: always()` ("Save compiler cache (ccache)"), which is
+      # the documented replacement for the deprecated `save-always`.
+      #
+      # KEY AND PATH ARE BYTE-IDENTICAL ON PURPOSE. This leg's key already
+      # carries asset_prefix + name + mode + ref, so the entry is leg-unique, and
+      # the prefix restore-key below is what turns a new commit into an
+      # incremental build. Reordering the key fields (e.g. moving the ref to the
+      # end of name+mode groups) would stop the prefix from matching and throw
+      # away every existing ccache entry: on run 49105822725 the basalt legs hit
+      # the prefix ...-basalt-stable-000b22f0ea46... and burned 405/604 misses =
+      # 67.05% on the new commit 26f09fdefa6f (job 151054179367 log, ccache
+      # stats at 12:06:13). Losing that prefix hit costs a full CUDA rebuild of
+      # the lane.
+      - name: Restore compiler cache (ccache)
+        id: restore-ccache
+        uses: actions/cache/restore@v6
         with:
           path: .ccache
           key: ${{ runner.os }}-ccache-${{ matrix.asset_prefix }}-${{ matrix.name }}-${{ matrix.mode }}-${{ matrix.ref }}
@@ -304,16 +360,6 @@ jobs:
         run: |
           mkdir -p .cache-refs
           echo "${{ matrix.ref }}" > ".cache-refs/${{ matrix.name }}-${{ matrix.mode }}.txt"
-
-      # Save all fork refs; check-forks restores via restore-keys "fork-refs-v2-".
-      - name: Save built refs to cache
-        uses: actions/cache@v6
-        with:
-          path: .cache-refs
-          key: fork-refs-v2-${{ github.run_id }}-${{ matrix.name }}-${{ matrix.mode }}
-          restore-keys: |
-            fork-refs-v2-
-          save-always: true
 
       # Publish THIS fork's release immediately on success — independent of other
       # matrix jobs, so a failure elsewhere doesn't block or skip this publish.
@@ -384,6 +430,119 @@ jobs:
             --title "$tag" \
             "${notes_args[@]}" \
             $( [ "$prerelease" = "true" ] && echo "--prerelease" )
+
+      # Non-empty probe for .ccache, consumed by "Save compiler cache (ccache)".
+      - name: Probe ccache contents
+        if: always()
+        id: ccache-content
+        run: |
+          n=$(find .ccache -type f 2>/dev/null | head -n 1 | wc -l | tr -d '[:space:]')
+          echo "nonempty=$n" >> "$GITHUB_OUTPUT"
+
+      # ccache half of the "Restore compiler cache (ccache)" pair, so that a
+      # FAILED build keeps the objects it compiled. The combined action cannot do
+      # this: its post step is gated by `post-if: "success()"` (actions/cache v6
+      # action.yml:44), and the input that used to force it, `save-always`, is
+      # deprecated (v6 action.yml:29-36). The documented replacement is this
+      # restore@v6 + save@v6 pair (save/README.md, "Always save cache").
+      # Measured cost of the gap, run 49105822725, BOTH basalt legs: job
+      # 151054179367 restored ...-basalt-stable-000b22f0ea46..., job
+      # 151054179243 restored ...-basalt-nightly-000b22f0ea46..., both then
+      # compiled the same new ref 26f09fdefa6f and both reported
+      # "Misses: 405 / 604 (67.05%)" (12:06:13 and 12:08:20), and neither log
+      # contains a single "Cache saved with key: Linux-ccache-..." line - the post
+      # step never ran, so all 810 fresh compiles were thrown away.
+      # Paying saves on failures is cheap in the same run: 2.56 GB in ~16.3 s at
+      # 414.8 MB/s (job 151054179228, 12:57:43.977 -> 12:58:00.248), 1.35 GB in
+      # ~6.4 s at 313.9 MB/s (job 151054179242), 315 MB in ~2.3 s (job
+      # 151054179166).
+      # Why a failed build cannot poison ccache: a failed compilation stores
+      # nothing ("Compilation failed - The compilation failed. No result stored in
+      # the cache.", ccache doc/manual.adoc:1600-1601), and an entry is keyed by a
+      # hash over the preprocessor output plus the compiler identity and options
+      # (doc/manual.adoc:1697-1719), so a cache left by an aborted build is a
+      # subset of correct entries, never a right-key-to-wrong-object mapping. Our
+      # own failure is the benign shape: basalt stable compiled and tarred
+      # (pkg/basalt-v0.7.3-linux-x64.tar.gz at 12:06:56) and died only on the
+      # runtime gate afterwards ("FATAL: bin/basalt does not link
+      # libcudart.so.13", 12:06:58).
+      # Guards on the if:
+      #  - !cancelled(): the docs recommendation for a step that must run
+      #    "regardless of its success or failure" - "Avoid using always for any
+      #    task that could suffer from a critical failure ... If you want to run a
+      #    job or step regardless of its success or failure, use the recommended
+      #    alternative: if: ${{ !cancelled() }}" (docs, expressions reference,
+      #    status check functions). A cancelled job is not a failed build: the
+      #    controller is already tearing the runner down, and that is where a
+      #    2.9 GB upload gets truncated - the recovery this step pays for is a
+      #    complete cache, not a half-written one.
+      #  - chk.skip: a leg that skipped the build never created .ccache, and
+      #    saving a missing path only warns ("Path Validation Error: Path(s)
+      #    specified in the action for caching do(es) not exist", toolkit
+      #    packages/cache/src/cache.ts:525-529).
+      #  - cache-hit: the documented guard (save/README.md "Always save cache").
+      #    The combined action's post step used to no-op on an exact key ("Cache
+      #    hit occurred on the primary key ..., not saving cache.", job
+      #    151054179144 at 11:54:06.411); save@v6 keeps no restore state of its own
+      #    (actions/cache src/saveImpl.ts:81-85, NullStateProvider), so the guard
+      #    has to be explicit now - a cache key cannot be rewritten ("You cannot
+      #    change the contents of an existing cache", docs, dependency caching
+      #    reference), and a force_build re-run of the same ref would otherwise
+      #    re-upload up to 2.9 GB against a key that is already written.
+      #  - nonempty: the build step's `mkdir -p $PWD/.ccache` runs before
+      #    `docker pull`, so a leg that dies at the pull has an EMPTY .ccache.
+      #    Archiving it under the leg's exact key would poison that key for the
+      #    whole TTL: every later run of that ref gets an exact hit on the empty
+      #    entry, and the cache-hit guard above then refuses to replace it.
+      - name: Save compiler cache (ccache)
+        if: ${{ !cancelled() && steps.chk.outputs.skip != 'true' && steps.restore-ccache.outputs.cache-hit != 'true' && steps.ccache-content.outputs.nonempty == '1' }}
+        uses: actions/cache/save@v6
+        with:
+          path: .ccache
+          key: ${{ steps.restore-ccache.outputs.cache-primary-key }}
+
+      # Save all fork refs; check-forks restores via restore-keys "fork-refs-v2-".
+      #
+      # Mechanism: `save-always: true` is deprecated by actions/cache v6
+      # ("save-always does not work as intended and will be removed in a future
+      # release", action.yml:29-36) - it is the source of the 14 warning
+      # annotations of run 49105822725 - and the combined action it belonged to
+      # arms a post-job save gated by `post-if: "success()"` (action.yml:44).
+      # This save keeps that success() gate on purpose: "A default status check of
+      # success() is applied unless you include one of these functions" (docs,
+      # expressions reference, status check functions), and the step sits after
+      # "Publish per-fork release".
+      #
+      # Do NOT add always() / !cancelled() here, unlike the ccache save above,
+      # where the payload is compile work. "Write built ref" also runs under the
+      # default success(), so a leg whose build failed writes no ref, and a leg
+      # whose build succeeded while Publish failed wrote a ref for a release that
+      # does not exist. Recording that ref is a false green: check-forks compares
+      # it to the fork's upstream head, reports "-> unchanged" every day after,
+      # and never rebuilds - the missing release is never produced. Left
+      # unsaved, the fork stays "-> changed" and self-heals on the next run,
+      # which is what the old post-if: "success()" was for.
+      #
+      # The cache-hit guard: save@v6 has no restore state of its own
+      # (src/saveImpl.ts:81-85) and a cache key cannot be rewritten ("You cannot
+      # change the contents of an existing cache", docs, dependency caching
+      # reference), so a leg that exact-hit its own key - a single-leg re-run
+      # reuses run_id - must not aim a write at it. The payload is 1.1 KB
+      # (1122-1141 B entries in the actions/caches API for run 49105822725).
+      #
+      # KEY UNCHANGED, and leg-unique by construction: it carries matrix.name and
+      # matrix.mode, so no two legs of one run can write the same key. Do NOT add
+      # a leg-independent key for .cache-refs: a leg that finished would then be
+      # restorable by a leg that has not finished, i.e. a partial tree feeding
+      # the planner. A leg with chk.skip=true never reaches "Write built ref" and
+      # never reaches this save; its ref is carried by the parent entry that the
+      # prefix restore-keys line already hands to every leg.
+      - name: Save built refs to cache
+        if: steps.restore-refs.outputs.cache-hit != 'true'
+        uses: actions/cache/save@v6
+        with:
+          path: .cache-refs
+          key: ${{ steps.restore-refs.outputs.cache-primary-key }}
 
   # Trigger the swap-image build ONLY after ALL parallel builds finish.
   # if: always() so it runs even if some builds failed; guarded below so it
