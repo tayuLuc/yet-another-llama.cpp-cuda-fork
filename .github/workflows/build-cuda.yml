@@ -419,17 +419,82 @@ jobs:
           # release at the same created_at, so the /releases list stopped
           # tracking recency and page 1 of the API stopped showing new builds.
           # That is what made the image fetcher read a stale slice.
+          #
+          # Every publish below is guarded by "does it already exist", because a
+          # second run over the same ref is a normal thing on this lane (a rerun
+          # after a red leg, a dispatch that races a dispatch), and the unguarded
+          # form dies in this step after a fully green build. Both shapes measured:
+          #   (a) the remote tag exists when we push - run 49170504869, job
+          #       151260008081, step "Publish per-fork release", exit code 1:
+          #         ! [rejected]  basalt-nightly-055e5ea9bcb8 -> basalt-nightly-055e5ea9bcb8 (already exists)
+          #         error: failed to push some refs to 'https://github.com/tayuLuc/yet-another-llama.cpp-cuda-fork'
+          #         hint: Updates were rejected because the tag already exists in the remote.
+          #   (b) this clone already has the tag (checkout is fetch-depth: 0) and the
+          #       remote tag is gone - `git tag <tag>` returns rc 128, fatal: tag
+          #       'mytag-123' already exists (rc 128 reproduced on a local stand with a
+          #       lane-shaped tag: fatal: tag 'vanilla-nightly-0123456789ab' already
+          #       exists). That is the state a force_build rerun leaves behind: it
+          #       deletes the release and the remote tag, not the tag inside a clone
+          #       fetched before that deletion.
+          # force_build is not the escape from either shape: it deletes the release and
+          # the remote tag, and it races the run that published them in the first place.
           git config user.name  "github-actions[bot]"
           git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
-          git commit --allow-empty -m "llama.cpp ${tag} (CUDA build $(date -u +%Y-%m-%dT%H:%M:%SZ))"
-          git tag "$tag"
-          git push origin "refs/tags/${tag}"
+          # Tag, three states. Existence is probed into variables first: `cmd && var=1`
+          # at top level is a set-e trap (a false test is the list's status and kills the
+          # step), so every probe below sits in an `if`.
+          tag_local=0
+          tag_remote=0
+          if git rev-parse -q --verify "refs/tags/${tag}" >/dev/null; then tag_local=1; fi
+          if git ls-remote --exit-code --tags origin "refs/tags/${tag}" >/dev/null 2>&1; then tag_remote=1; fi
+          if [ "$tag_remote" = "1" ]; then
+            # Shape (a): another run of this lane published this ref already (the tag on
+            # the remote is the proof). Reuse it: no second empty commit, no tag push -
+            # re-anchoring a published tag would move the release's sort position on
+            # /releases, which is exactly what the empty-commit anchor is for.
+            echo "tag ${tag} is on the remote - reusing it, no new empty commit, no tag push"
+            if [ "$tag_local" != "1" ]; then
+              # Adopt the remote's tag object, so this job and the release agree on the
+              # target. Failing here is correct: publishing onto a tag we cannot read is
+              # not publishing.
+              git fetch --force origin "refs/tags/${tag}:refs/tags/${tag}"
+            fi
+          elif [ "$tag_local" = "1" ]; then
+            # Shape (b): force_build deleted the release and the remote tag, and this
+            # clone (fetch-depth: 0) still carries the tag from its checkout - it points
+            # at the PREVIOUS run's empty commit. Re-anchor it, or the new release lands
+            # on the stale created_at upstream #7 exists to prevent (and the image
+            # fetcher reads yesterday's slice of /releases).
+            echo "tag ${tag} exists in this clone only (force_build deleted the remote tag) - re-anchoring"
+            git tag -d "$tag" >/dev/null
+            git commit --allow-empty -m "llama.cpp ${tag} (CUDA build $(date -u +%Y-%m-%dT%H:%M:%SZ))"
+            git tag "$tag"
+            git push origin "refs/tags/${tag}"
+          else
+            git commit --allow-empty -m "llama.cpp ${tag} (CUDA build $(date -u +%Y-%m-%dT%H:%M:%SZ))"
+            git tag "$tag"
+            git push origin "refs/tags/${tag}"
+          fi
           echo "Publishing $tag (prerelease=$prerelease) from $f"
-          gh release create "$tag" "$f" "${extra_args[@]}" \
-            --repo "${{ github.repository }}" \
-            --title "$tag" \
-            "${notes_args[@]}" \
-            $( [ "$prerelease" = "true" ] && echo "--prerelease" )
+          # Release: create it only when it is missing (gh release create on an existing
+          # tag fails with "release already exists"); the asset goes through a separate
+          # --clobber upload, so a rerun tops up the asset on a release left asset-less
+          # by a run that died between create and upload. That half-published state is
+          # what the consumer reads as a missing tarball (fetch-binaries.sh of
+          # tayuLuc/llama-swap-cuda-images), so it is the part worth re-doing.
+          prerelease_args=()
+          if [ "$prerelease" = "true" ]; then prerelease_args+=(--prerelease); fi
+          if gh release view "$tag" --repo "${{ github.repository }}" >/dev/null 2>&1; then
+            echo "release ${tag} exists - keeping its notes, uploading assets with --clobber"
+          else
+            gh release create "$tag" \
+              --repo "${{ github.repository }}" \
+              --title "$tag" \
+              "${notes_args[@]}" \
+              "${prerelease_args[@]}"
+          fi
+          gh release upload "$tag" "$f" "${extra_args[@]}" \
+            --repo "${{ github.repository }}" --clobber
 
       - name: Probe ccache contents
         if: always()
