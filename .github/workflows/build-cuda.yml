@@ -431,13 +431,30 @@ jobs:
             "${notes_args[@]}" \
             $( [ "$prerelease" = "true" ] && echo "--prerelease" )
 
-      # Non-empty probe for .ccache, consumed by "Save compiler cache (ccache)".
       - name: Probe ccache contents
         if: always()
         id: ccache-content
         run: |
-          n=$(find .ccache -type f 2>/dev/null | head -n 1 | wc -l | tr -d '[:space:]')
-          echo "nonempty=$n" >> "$GITHUB_OUTPUT"
+          # No pipe here on purpose. A default `run:` step is executed as
+          # `bash --noprofile --norc -eo pipefail {0}` (docs, workflow syntax:
+          # shell defaults), so `find ... | head -n 1 | wc -l` puts find in the
+          # left side of a pipeline that exits early: once the tree is larger
+          # than the pipe buffer - a real .ccache is thousands of files - find
+          # dies of SIGPIPE with rc 141 and pipefail propagates it. Measured on
+          # 13.12 under `bash -e -o pipefail`: rc=141 in 7/7 runs on a 6000-file
+          # tree (876 KiB of find output), rc=0 on a 3000-file tree (251 KiB) -
+          # a size-dependent red, the shellcheck SC2337 class ("In pipefail mode,
+          # the exit code of grep -q/-m/-L is subject to a race"). The `|| true`
+          # absorbs find's rc=1 when .ccache does not exist (measured rc=1 for
+          # the old form): this step is `if: always()`, and a step that dies
+          # here turns a green leg red - and the refs save at the end of this
+          # job runs under the default success(), so it would be skipped.
+          first=$(find .ccache -type f 2>/dev/null || true)
+          if [ -n "$first" ]; then
+            echo "nonempty=1" >> "$GITHUB_OUTPUT"
+          else
+            echo "nonempty=0" >> "$GITHUB_OUTPUT"
+          fi
 
       # ccache half of the "Restore compiler cache (ccache)" pair, so that a
       # FAILED build keeps the objects it compiled. The combined action cannot do
