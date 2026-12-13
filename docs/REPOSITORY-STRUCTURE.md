@@ -15,6 +15,7 @@ ai-dock/llama.cpp-cuda/
 │   └── TROUBLESHOOTING.md          # Detailed troubleshooting guide
 │
 ├── scripts/
+│   ├── ci-cache-evidence.py      # Collect cache-step and warning evidence from a run
 │   ├── test-build.sh               # Local build testing script
 │   └── check-releases.sh           # Check for new upstream releases
 │
@@ -112,6 +113,28 @@ Features:
 - Compares upstream vs our latest release
 - Shows when builds are needed
 - Provides release links
+
+#### `ci-cache-evidence.py`
+Reads a finished (or still running) `build-cuda.yml` run and prints what the cache
+steps actually did: which keys were saved, restored, missed, which steps were
+skipped, and how many `##[warning]` / `##[error]` annotations and deprecation
+messages the run carries. `build-cuda.yml` triggers on `schedule` and
+`workflow_dispatch` only, so a change to its cache steps has no CI proof on the
+PR - this is the measurement that closes that gap.
+
+```bash
+python3 scripts/ci-cache-evidence.py [RUN_ID ...]     # --repo owner/name, --out DIR
+```
+
+Two routes are the reason this is a script and not one `gh run view` call:
+`gh run view --job <id> --log` refuses to serve logs while the run is in progress,
+so the tool uses `gh api repos/<r>/actions/jobs/<id>/logs`; and
+`.output.annotations[]` is empty on valid runs, so annotations come from
+`gh api repos/<r>/check-runs/<job_id>/annotations`.
+
+Exit codes: `0` all logs fetched and counted, `1` at least one job log unavailable
+(a zero count on a missing log is not evidence of zero warnings), `2` the run is
+unreadable.
 
 ### Issue Templates
 
