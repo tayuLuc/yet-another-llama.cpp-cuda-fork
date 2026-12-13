@@ -59,6 +59,49 @@ git clone "https://github.com/${REPO}.git" src
 cd src
 git checkout "$REF"
 
+# The author's release Configure, .github/workflows/release.yml at
+# 26f09fdefa6f6016d38b96929921d4400ea64b5a lines 73-86, verbatim:
+#   # the archive ships pyproject.toml and uv.lock, not an environment: the user's `uv sync` makes it;
+#   # nor the build machine's CUDA folder as a RUNPATH: the user's loader finds cuBLAS
+#   - name: Configure
+#     run: >
+#       cmake -S . -B build -G Ninja
+#       -DCMAKE_BUILD_TYPE=Release
+#       -DBUILD_TESTING=OFF
+#       -DBASALT_MODELS=all
+#       -DBASALT_PYTHON_ENV=OFF
+#       -DBASALT_CUDA_RUNPATH=OFF
+#       -DCMAKE_CUDA_ARCHITECTURES=${{ matrix.cuda_arch }}
+# Of those two flags this lane adds only -DBASALT_CUDA_RUNPATH=OFF.
+#
+# RUNPATH=OFF is what the author ships: cmake/cublas.cmake:12 states "The release
+# archives are built with -DBASALT_CUDA_RUNPATH=OFF (a build machine's folder means
+# nothing elsewhere)", and :19-23 shows the flag's whole effect - a single
+# `LINKER:--enable-new-dtags,-rpath,${CUDAToolkit_LIBRARY_DIR}` on cublas_library.
+# Measured today: our published basalt-000b22f0ea46 asset carries RUNPATH
+# /usr/local/cuda/lib64 (readelf -d), the author's v0.7.3 asset carries RUNPATH
+# /usr/local/cuda-13.0/targets/x86_64-linux/lib. Both resolve inside the CUDA runtime
+# image as it is built now (its LD_LIBRARY_PATH=/usr/local/cuda/lib64 is searched
+# before RUNPATH), so OFF is hygiene, not a fix: it drops the last dependency on the
+# builder's CUDA layout (the devel image's CUDAToolkit_LIBRARY_DIR is
+# /usr/local/cuda/targets/x86_64-linux/lib, measured in the same container).
+# The price, in the author's words (cmake/cublas.cmake:10-13): with ON "a source build
+# finds the cuBLAS of the toolkit it was built with, ld.so.conf or not"; with OFF "the
+# loader's own search decides", so a bare-metal consumer must carry cuBLAS on its own
+# search path. The llama-swap image is not bare metal (it ships libcublas in
+# /usr/local/cuda/lib64), so the lane takes the author's choice.
+#
+# -DBASALT_PYTHON_ENV is deliberately NOT passed. The flag is not inert
+# (cmake/python_env.cmake:2,6,45: with the default ON the build finds uv - downloading
+# uv 0.12.19 into the build folder at configure time when PATH has none - and runs
+# `uv sync --locked --inexact`, creating .venv in the source tree); it is inert for the
+# ARTIFACT, because the packer ships no environment (tools/package_release.py:7, "No
+# CUDA libraries and no Python environment are packed") and the consumer image builds
+# the venv itself (tayuLuc/llama-swap-cuda-images Dockerfile:55 uv base, :71-72
+# `uv venv ... /opt/llama/basalt/.venv` + `uv pip install -r ...`). Measured: the
+# published basalt-000b22f0ea46 tree has no .venv and no pyvenv.cfg. Switching the flag
+# changes build-time network and .venv behaviour, not the artifact, so it stays a lane
+# owner's decision and out of this gate fix.
 #
 # Configure output goes to a file, not straight to the job log, so the CUDA toolkit
 # major can be asserted from it (probe (d) below); the rc is taken from cmake itself,
@@ -128,6 +171,36 @@ tar -xzf "src/pkg/basalt-${TAG}-linux-x64.tar.gz" -C "binaries/${SUBDIR}" --stri
 
 [ -x "binaries/${SUBDIR}/bin/basalt" ] || { echo "FATAL: bin/basalt missing after unpack" >&2; ls -R "binaries/${SUBDIR}" | head >&2; exit 1; }
 
+# Tree completeness, from the consumer's own manifest. The image repo selects this asset
+# by the basalt row of its BACKENDS table -
+# tayuLuc/llama-swap-cuda-images/scripts/fetch-binaries.sh:65:
+#   basalt|basalt-v[0-9]+\.[0-9]+\.[0-9]+-linux-x64\.tar\.gz$@llama\.cpp-.*basalt-nightly.*-amd64\.tar\.gz$|bin/basalt bin/basalt-vision|jesdga95/basalt|1|requirements.txt|builder
+# field 4 = the executables it ldd-gates (Dockerfile:209-220), field 6 = the files whose
+# absence it fails the image build on ("unpacked without $f", fetch-binaries.sh:233-240),
+# and Dockerfile:58 COPYs that field-6 file into the venv stage. The lane is the producer
+# of that tree, so the same list is checked here, at the stage that creates it: a missing
+# path must name itself in a build log, not surface as a Docker COPY error three repos
+# away. Measured on the node: the published basalt-000b22f0ea46 tree (226 files) ships
+# bin/basalt, bin/basalt-bench, bin/basalt-vision, requirements.txt, serve/, tools/,
+# data/, docs/ and no pyproject.toml/uv.lock; the author's v0.7.3 tree (216 files) also
+# ships bin/basalt-probe and requirements.txt. Upstream moved that pin list into
+# pyproject.toml + uv.lock (tree at 26f09fdefa6f6016d38b96929921d4400ea64b5a has both, no
+# requirements.txt - gh api contents listing; its packer's FILES list,
+# tools/package_release.py:24, ships them), and the consumer is moving to that form. So
+# the manifest gate takes EITHER generation - it does not synthesise requirements.txt:
+# upstream abandoned that file, and a lane-generated dependency file would be a pins
+# sheet the lane owns for a tree the author no longer ships.
+for p in bin/basalt bin/basalt-vision serve; do
+  [ -e "binaries/${SUBDIR}/${p}" ] || { echo "FATAL: release tree is missing ${p} - the consumer's basalt row requires it (fetch-binaries.sh:65, checked at :227-240)" >&2; ls -R "binaries/${SUBDIR}" | head -40 >&2; exit 1; }
+done
+if [ -f "binaries/${SUBDIR}/requirements.txt" ]; then
+  echo "release tree manifest: $(wc -l < "binaries/${SUBDIR}/requirements.txt") lines of requirements.txt (the pin list the image installs)"
+elif [ -f "binaries/${SUBDIR}/pyproject.toml" ] && [ -f "binaries/${SUBDIR}/uv.lock" ]; then
+  echo "release tree manifest: pyproject.toml + uv.lock (upstream's uv form; the image builds the venv from it)"
+else
+  echo "FATAL: release tree carries neither requirements.txt nor (pyproject.toml + uv.lock): nothing to install the server's Python side from" >&2
+  ls -l "binaries/${SUBDIR}" >&2; exit 1
+fi
 find "binaries/${SUBDIR}/bin/" -type f -executable -exec strip {} \; 2>/dev/null || true
 
 {
