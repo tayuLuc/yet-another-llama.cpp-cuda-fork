@@ -206,10 +206,18 @@ tar -xzf "src/pkg/basalt-${TAG}-linux-x64.tar.gz" -C "binaries/${SUBDIR}" --stri
 for p in bin/basalt bin/basalt-vision serve; do
   [ -e "binaries/${SUBDIR}/${p}" ] || { echo "FATAL: release tree is missing ${p} - the consumer's basalt row requires it (fetch-binaries.sh:65, checked at :227-240)" >&2; ls -R "binaries/${SUBDIR}" | head -40 >&2; exit 1; }
 done
-if [ -f "binaries/${SUBDIR}/requirements.txt" ]; then
+# Branch order mirrors the consumer's predicate exactly - lock pair first, requirements
+# second (tayuLuc/llama-swap-cuda-images scripts/fetch-binaries.sh:296-305 at eadda37fec28,
+# "form: lock" then "form: requirements"). The accepted SET is the same union either way,
+# which is what this gate protects; the order is what makes the line below say the same
+# thing the image will do when a tree carries both forms (the lock wins there, so a
+# requirements-first wording would promise a pin list the image never installs). Measured
+# tree shapes: author v0.7.3 = requirements.txt only, every tree after upstream
+# 6b1012efdb5a = lock pair only, so the tie is not reachable in a release today.
+if [ -f "binaries/${SUBDIR}/pyproject.toml" ] && [ -f "binaries/${SUBDIR}/uv.lock" ]; then
+  echo "release tree manifest: pyproject.toml + uv.lock (upstream's uv form; the image builds the venv from it, and takes it over a coexisting requirements.txt)"
+elif [ -f "binaries/${SUBDIR}/requirements.txt" ]; then
   echo "release tree manifest: $(wc -l < "binaries/${SUBDIR}/requirements.txt") lines of requirements.txt (the pin list the image installs)"
-elif [ -f "binaries/${SUBDIR}/pyproject.toml" ] && [ -f "binaries/${SUBDIR}/uv.lock" ]; then
-  echo "release tree manifest: pyproject.toml + uv.lock (upstream's uv form; the image builds the venv from it)"
 else
   echo "FATAL: release tree carries neither requirements.txt nor (pyproject.toml + uv.lock): nothing to install the server's Python side from" >&2
   ls -l "binaries/${SUBDIR}" >&2; exit 1
