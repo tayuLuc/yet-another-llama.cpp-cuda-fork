@@ -113,7 +113,7 @@ jobs:
 
           for i in $(seq 0 $((COUNT-1))); do
             NAME=$(jq -r ".forks[$i].name" forks.json)
-            if [ -n "$ONLY" ] && ! echo " $ONLY " | grep -q " $NAME "; then continue; fi
+            if [ -n "$ONLY" ] && ! grep -q " $NAME " <<< " $ONLY "; then continue; fi
             REPO=$(jq -r ".forks[$i].repo" forks.json)
             BRANCH=$(jq -r ".forks[$i].branch // \"\"" forks.json)
             SUBDIR=$(jq -r ".forks[$i].subdir" forks.json)
@@ -130,7 +130,7 @@ jobs:
               REL_PRE=$(echo "$REL" | jq -r '.prerelease')
               REL_REF=$(echo "$REL" | jq -r '.target_commitish')
               # target_commitish may be a branch name (e.g. turboquant) -> resolve to SHA
-              if ! echo "$REL_REF" | grep -qE '^[0-9a-f]{40}$'; then
+              if ! grep -qE '^[0-9a-f]{40}$' <<< "$REL_REF"; then
                 REL_REF=$(api "https://api.github.com/repos/${REPO}/commits/${REL_REF}" '.sha // empty')
                 [ "$REL_REF" = "null" ] && REL_REF=""
               fi
@@ -193,7 +193,7 @@ jobs:
             fi
           done
 
-          echo "matrix=$(echo "$MATRIX_ITEMS" | jq -c '{include: .}')" >> $GITHUB_OUTPUT
+          echo "matrix=$(echo "$MATRIX_ITEMS" | jq -c '{include: .}')" >> "$GITHUB_OUTPUT"
 
   build:
     needs: check-forks
@@ -237,7 +237,6 @@ jobs:
           GH_TOKEN: ${{ github.token }}
         run: |
           FORCE="${{ github.event.inputs.force_build }}"
-          ONLY="${{ github.event.inputs.forks }}"   # empty = all forks
           SHA12="${{ matrix.ref }}"
           SHA12="${SHA12:0:12}"
           if [ "${{ matrix.mode }}" = "stable" ]; then
@@ -313,11 +312,11 @@ jobs:
           RELTAG: ${{ matrix.reltag }}
           MODE: ${{ matrix.mode }}
         run: |
-          mkdir -p $PWD/.ccache
-          docker pull nvidia/cuda:${CUDA_TAG}
+          mkdir -p "$PWD/.ccache"
+          docker pull "nvidia/cuda:${CUDA_TAG}"
           docker run --rm \
-            -v $PWD:/workspace \
-            -v $PWD/.ccache:/root/.ccache \
+            -v "$PWD:/workspace" \
+            -v "$PWD/.ccache:/root/.ccache" \
             -e CCACHE_DIR=/root/.ccache \
             -e REPO="${REPO}" \
             -e BRANCH="${BRANCH}" \
@@ -329,7 +328,7 @@ jobs:
             -e KIND="${KIND}" \
             -e ASSET_PREFIX="${ASSET_PREFIX}" \
             -e CUDA_TAG="${CUDA_TAG}" \
-            nvidia/cuda:${CUDA_TAG} \
+            "nvidia/cuda:${CUDA_TAG}" \
             bash /workspace/scripts/build-inside.sh
 
           # No `docker rmi` here (it was added in c1cfc0a, "More aggressive space
@@ -338,7 +337,7 @@ jobs:
           # Meanwhile the image is several GB per build and Docker Hub caps
           # anonymous pulls at 100/hour per IP, shared across runner ranges - so
           # throwing it away only guarantees the next run re-downloads it.
-          sudo chown -R $(id -u):$(id -g) $PWD
+          sudo chown -R "$(id -u):$(id -g)" "$PWD"
           df -h
 
       - name: Create tarball
@@ -346,7 +345,7 @@ jobs:
         run: |
           cd binaries
           tar -czf "${{ matrix.asset_prefix }}-${{ matrix.name }}-${{ matrix.mode }}-amd64.tar.gz" "${{ matrix.subdir }}"
-          ls -lh *.tar.gz
+          ls -lh ./*.tar.gz
 
       - name: Upload artifact
         if: steps.chk.outputs.skip != 'true'
@@ -409,7 +408,7 @@ jobs:
           # swap image gets CUDA from its nvidia/cuda:runtime base instead.
           extra_args=()
           if [ "$name" = "vanilla" ] && ls cuda-asset/cuda-runtime-*.tar.gz >/dev/null 2>&1; then
-            cuda_asset=$(ls cuda-asset/cuda-runtime-*.tar.gz | head -1)
+            cuda_asset=$(find cuda-asset -maxdepth 1 -name 'cuda-runtime-*.tar.gz' -print -quit)
             extra_args+=("$cuda_asset")
             echo "  + CUDA runtime asset: $cuda_asset"
           fi
