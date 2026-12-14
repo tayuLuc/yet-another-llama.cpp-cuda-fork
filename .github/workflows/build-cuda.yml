@@ -295,9 +295,9 @@ jobs:
         uses: actions/cache/restore@v6
         with:
           path: .ccache
-          key: ${{ runner.os }}-ccache-${{ matrix.asset_prefix }}-${{ matrix.name }}-${{ matrix.mode }}-${{ matrix.ref }}
+          key: ${{ runner.os }}-ccache-${{ matrix.asset_prefix }}-${{ matrix.name }}-${{ matrix.ref }}
           restore-keys: |
-            ${{ runner.os }}-ccache-${{ matrix.asset_prefix }}-${{ matrix.name }}-${{ matrix.mode }}-
+            ${{ runner.os }}-ccache-${{ matrix.asset_prefix }}-${{ matrix.name }}-
 
       - name: Build ${{ matrix.name }} (${{ matrix.mode }}) with CUDA
         if: steps.chk.outputs.skip != 'true'
