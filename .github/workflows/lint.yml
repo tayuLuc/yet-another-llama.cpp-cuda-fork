@@ -26,3 +26,6 @@ jobs:
 
       - name: actionlint
         run: /tmp/actionlint .github/workflows/*.yml
+
+      - name: probe
+        run: echo $(ls)
